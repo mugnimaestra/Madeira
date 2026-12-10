@@ -3,8 +3,8 @@
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
 #
 # Applies this repository's Wine PE changes (build/wine-patches/*.patch, in
-# order) to the wine checkout before tools/build/build-wine.sh and
-# build/wine-pe/build-modules.sh build Wine modules.
+# order) to the wine checkout before build/wine-pe/build-modules.sh builds
+# Wine modules.
 # The wine submodule and its repository are not changed: the patches only
 # touch the working tree, and a patch already applied is skipped, so every
 # build script can call this. `apply.sh --revert` takes them out again.
