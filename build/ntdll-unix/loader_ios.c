@@ -3445,6 +3445,28 @@ static void start_main_thread(void)
     init_thread_stack( teb, 0, 0, 0 );
     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
     ios_default_keyed_event_register( keyed_event );
+    /* Reserve any opt-in guest jumbo holdback BEFORE FEX's host arena.
+     *
+     * When jumbo-mb is 0 (the default), ios_jumbo_holdback_init() returns
+     * immediately without touching VA space, so existing titles keep the exact
+     * default 16 GB FEX high band. When MADEIRA_RDR2_VA_HOLD already installed
+     * a holdback in virtual_init(), ios_jumbo_holdback_init() likewise leaves
+     * it untouched.
+     *
+     * On a 512 GB non-extended-VA iPad (e.g. iPad13,4), startup has one 48 GB
+     * free hole at [0x73ffff0000, 0x8000000000) and a separate ~7.2 GB hole at
+     * [0x7038xxxxxx, 0x71ffe00000). UE5's FMallocBinned3 issues an unhinted
+     * 48 GB (49152 MB) MEM_RESERVE | MEM_TOP_DOWN and commits across all 48
+     * 1 GB pools. Running ios_reserve_fex_arena() first grabs
+     * [0x7c00000000, 0x8000000000) and fragments the 48 GB hole down to ~32 GB,
+     * making jumbo-mb = 49152 impossible. Holding the opt-in jumbo range first
+     * preserves the full 48 GB hole while ios_reserve_fex_arena() falls through
+     * (or uses arena-mb = 4096) into the remaining 7.2 GB hole. */
+    {
+        extern void ios_jumbo_holdback_init( void );
+        WINE_IOS_LOG("ios_jumbo_holdback_init...");
+        ios_jumbo_holdback_init();
+    }
     /* ml756: take FEX's host arena BEFORE any PE module is placed.
      *
      * This is the whole point of the placeholder: once guest DLLs start
@@ -3455,15 +3477,6 @@ static void start_main_thread(void)
      * first PE placement. */
     WINE_IOS_LOG("ios_reserve_fex_arena...");
     ios_reserve_fex_arena();
-    /* ml997: the guest jumbo holdback runs AFTER the arena, never before.
-     * rdr65 held 9216 MB at jit-pool-init and the arena then found nothing in 9
-     * candidates ("ml774 NO ARENA RESERVED"), which cost FEX its private band
-     * and produced 683 failed 64KB RWX CodeBuffer allocations. The arena is
-     * small and must win; the holdback takes what is left. */
-    {
-        extern void ios_jumbo_holdback_init( void );
-        ios_jumbo_holdback_init();
-    }
 
     WINE_IOS_LOG("load_ntdll...");
     load_ntdll();
