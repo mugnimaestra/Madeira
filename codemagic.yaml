@@ -14,13 +14,8 @@ workflows:
         - $CM_BUILD_DIR/toolchains/llvm-ios-build/lib
         - $CM_BUILD_DIR/toolchains/llvm-ios-build/include
         - $CM_BUILD_DIR/toolchains/llvm-project/llvm/include
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: ue5-fixes
-          include: true
-          source: true
+    # Triggered on demand via GitHub Actions fallback-codemagic (on xcode-27 timeout)
+    # or manually from the Codemagic UI so free M2 minutes are not spent when GitHub succeeds.
     scripts:
       - name: Run host verification checks
         script: |

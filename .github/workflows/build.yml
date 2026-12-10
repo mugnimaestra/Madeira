@@ -407,3 +407,42 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
+
+  fallback-codemagic:
+    needs: [plan, reuse, llvm, fex, i386, runtime, app]
+    if: |
+      always() &&
+      github.event_name != 'pull_request' &&
+      needs.reuse.result != 'success' &&
+      needs.app.result != 'success' &&
+      (needs.plan.result == 'cancelled' || needs.llvm.result == 'cancelled' || needs.fex.result == 'cancelled' || needs.i386.result == 'cancelled' || needs.runtime.result == 'cancelled' || needs.app.result == 'cancelled')
+    runs-on: ubuntu-latest
+    env:
+      CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+      CODEMAGIC_APP_ID: ${{ vars.CODEMAGIC_APP_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Trigger Codemagic fallback build on GitHub runner timeout
+        run: |
+          set -euo pipefail
+          if [[ -z "${CODEMAGIC_API_TOKEN:-}" || -z "${CODEMAGIC_APP_ID:-}" ]]; then
+            echo "Codemagic fallback credentials not configured; skipping."
+            exit 0
+          fi
+          # Skip if a newer push superseded this run (concurrency cancel-in-progress).
+          latest_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}" --jq '.sha')"
+          if [[ "$latest_sha" != "$GITHUB_SHA" ]]; then
+            echo "Run was superseded by newer commit ${latest_sha}; skipping Codemagic fallback."
+            exit 0
+          fi
+          echo "GitHub xcode-27 timed out on ${GITHUB_REF_NAME}@${GITHUB_SHA}; triggering Codemagic build-ipa..."
+          payload="$(jq -nc --arg workflow_id "build-ipa" --arg branch "${GITHUB_REF_NAME}" '{workflow_id: $workflow_id, branch: $branch}')"
+          resp="$(curl -sS -w '\n%{http_code}' -X POST \
+            -H 'Content-Type: application/json' \
+            -H "x-auth-token: ${CODEMAGIC_API_TOKEN}" \
+            -d "$payload" \
+            "https://codemagic.io/api/v3/apps/${CODEMAGIC_APP_ID}/builds")"
+          http_code="$(printf '%s\n' "$resp" | tail -n 1)"
+          body="$(printf '%s\n' "$resp" | sed '$d')"
+          echo "Codemagic API HTTP ${http_code}: ${body}"
+          [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]]
