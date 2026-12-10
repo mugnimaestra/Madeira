@@ -46,7 +46,12 @@ workflows:
       - name: Build Madeira IPA
         script: |
           set -euo pipefail
+          # Strip Codemagic's .pyenv/shims from PATH so Mesa/Meson doesn't hit
+          # broken pyenv shims like python3.13 (exit 127) during kosmickrisp.
+          export PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)"
           export PATH="$HOME/.cargo/bin:$PATH"
+          which python3
+          python3 --version
           xcodebuild -version
           ./tools/build-ipa.sh
           test -s dist/Madeira.ipa
