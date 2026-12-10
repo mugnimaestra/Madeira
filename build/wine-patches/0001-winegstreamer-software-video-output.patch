@@ -1,0 +1,72 @@
+diff --git a/dlls/winegstreamer/video_decoder.c b/dlls/winegstreamer/video_decoder.c
+index 7e8b7de7..9909b49f 100644
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -106,6 +106,7 @@ struct video_decoder
+ 
+     IMFVideoSampleAllocatorEx *allocator;
+     BOOL allocator_initialized;
++    BOOL software_output;
+     IMFTransform *copier;
+     IMFMediaBuffer *temp_buffer;
+ 
+@@ -841,11 +842,16 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
+     switch (message)
+     {
+     case MFT_MESSAGE_SET_D3D_MANAGER:
++        if (decoder->software_output && param)
++        {
++            WARN("Madeira software-video mode: refusing D3D manager.\n");
++            return E_NOTIMPL;
++        }
+         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
+             return hr;
+ 
+         uninit_allocator(decoder);
+-        if (param)
++        if (param || decoder->software_output)
+             decoder->output_info.dwFlags |= MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
+         else
+             decoder->output_info.dwFlags &= ~MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
+@@ -1635,11 +1641,21 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, U
+         const GUID *const *output_types, UINT output_type_count, IUnknown *outer, struct video_decoder **out)
+ {
+     struct video_decoder *decoder;
++    char d3d_video[2];
+     HRESULT hr;
+ 
+     if (!(decoder = calloc(1, sizeof(*decoder))))
+         return E_OUTOFMEMORY;
+ 
++    /* Madeira/DXMT has no D3D11 DXGI_FORMAT_NV12 texture support; default to
++     * CPU 2D-buffer samples (IMFVideoSampleAllocatorEx -> MFCreate2DMediaBuffer)
++     * while keeping VideoToolbox hardware decoding on the unix side. Set
++     * MADEIRA_MF_D3D_VIDEO=1 to restore the stock D3D11-aware path. */
++    decoder->software_output = !(GetEnvironmentVariableA("MADEIRA_MF_D3D_VIDEO",
++            d3d_video, sizeof(d3d_video)) == 1 && d3d_video[0] == '1');
++    if (decoder->software_output)
++        decoder->output_info.dwFlags |= MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
++
+     decoder->IUnknown_inner.lpVtbl = &unknown_vtbl;
+     decoder->IMFTransform_iface.lpVtbl = &transform_vtbl;
+     decoder->refcount = 1;
+@@ -1655,8 +1671,8 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, U
+     if (FAILED(hr = MFCreateAttributes(&decoder->attributes, 16)))
+         goto failed;
+     if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_LOW_LATENCY, FALSE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, TRUE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, TRUE))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, !decoder->software_output))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, !decoder->software_output))
+             || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes,
+                     &MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, FALSE)))
+         goto failed;
+@@ -1735,7 +1751,7 @@ HRESULT h264_decoder_create(REFIID riid, void **out)
+     decoder->input_info.dwFlags = MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
+             | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE;
+     decoder->input_info.cbSize = 0x1000;
+-    decoder->output_info.dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
++    decoder->output_info.dwFlags |= MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
+             | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE;
+     decoder->output_info.cbSize = 1920 * 1088 * 2;
+ 
