@@ -38,9 +38,17 @@ workflows:
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup --version
           cargo --version
+      - name: Seed completed artifacts from GitHub Actions fallback run
+        script: |
+          set -euo pipefail
+          python3 tools/build/fetch-gh-artifacts.py --env-out .gh-artifacts.env
       - name: Build Madeira IPA
         script: |
           set -euo pipefail
+          if [[ -f .gh-artifacts.env ]]; then
+            # shellcheck disable=SC1091
+            source .gh-artifacts.env
+          fi
           # Strip Codemagic's .pyenv/shims from PATH so Mesa/Meson doesn't hit
           # broken pyenv shims like python3.13 (exit 127) during kosmickrisp.
           export PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '\.pyenv/shims' | paste -sd ':' -)"
