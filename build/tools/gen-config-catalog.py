@@ -1098,7 +1098,7 @@ OVERLAY = {
     "env.MADEIRA_D3D11_GETDATA_PARK": {"category": "Direct3D 9/10/11 (DXMT)",
                 "title": "Direct3D 11: park tight GetData() query spin loops",
                 "kind": "bool", "default": "1", "sources": ["build/dxmt-patches/0003-d3d11-getdata-bounded-park.patch"],
-                "note": "1 (default): after a tight burst of S_FALSE GetData() polls on D3D11 EVENT/TIMESTAMP queries, flushes if needed and cooperatively parks on WaitCPUFenceBounded(250 us) without holding the immediate-context lock, preventing multi-million/sec IOKit/IOGPU MTLSharedEvent spins on UE5 GameThread. 0: unthrottled polling, as before. Read once per session."},
+                "note": "1 (default): after a tight burst of S_FALSE GetData() polls on D3D11 EVENT/TIMESTAMP/OCCLUSION/OCCLUSION_PREDICATE queries, flushes only if the query's chunk is still unsubmitted and cooperatively parks on WaitCPUFenceBounded(250 us) without holding the immediate-context lock, preventing tight IOKit/IOGPU and RHIThread spins on UE5. 0: unthrottled polling, as before. Read once per session."},
     # DXMT's Direct3D 9 index buffers read it (dxmt, build/dxmt-patches/0001-d3d9-index-range-per-draw.patch).
     "env.MADEIRA_D3D9_INDEX_RANGE": {"category": "Direct3D 9/10/11 (DXMT)",
                 "title": "Direct3D 9: upload only the index bytes a draw reads",

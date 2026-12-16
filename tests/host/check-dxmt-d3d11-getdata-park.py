@@ -7,22 +7,26 @@
 
 Checks:
 1. The patch file exists, is documented in build/dxmt-patches/README.md, touches
-   only src/d3d11/d3d11_context_imm.cpp and src/d3d11/d3d11_query.hpp, and all
-   dxmt patches apply cleanly in order and reverse-apply back to HEAD in a
-   temp checkout built from `git -C dxmt show HEAD:<file>` (idempotent even if
-   the dxmt working tree is dirty).
+   only src/d3d11/d3d11_context_imm.cpp, src/d3d11/d3d11_query.cpp, and
+   src/d3d11/d3d11_query.hpp, and all dxmt patches apply cleanly in order and
+   reverse-apply back to HEAD in a temp checkout built from
+   `git -C dxmt show HEAD:<file>` (idempotent even if the dxmt working tree is
+   dirty).
 2. Source invariants:
    - Opt-out kill switch MADEIRA_D3D11_GETDATA_PARK defaults ON (`!= "0"`).
    - GetData() calls cmd_queue.WaitCPUFenceBounded(...) without holding mutex.
-   - Event, timestamp, and timestamp-disjoint queries all route through the
-     bounded park path.
-3. Compiles and runs the real patched MTLD3D11EventQueryImpl, GetData/End/Commit
-   helpers, and CommandQueue::WaitCPUFenceBounded under -Wall -Wextra -Werror
-   (and ASan+UBSan when available) to prove:
+   - Event, timestamp, timestamp-disjoint, occlusion, and occlusion-predicate
+     queries all route through the bounded park path (including deferred
+     ExecuteCommandList -> DoDeferredQuery).
+3. Compiles and runs the real patched MTLD3D11EventQueryImpl, OcculusionQuery,
+   GetData/End/Commit helpers, and CommandQueue::WaitCPUFenceBounded under
+   -Wall -Wextra -Werror (and ASan+UBSan when available) to prove:
    - Tight S_FALSE spin polls drop dramatically when parking is enabled vs
      MADEIRA_D3D11_GETDATA_PARK=0, while wake latency stays < 5 ms.
-   - D3D11_QUERY_EVENT, D3D11_QUERY_TIMESTAMP, and D3D11_QUERY_TIMESTAMP_DISJOINT
-     all park and return S_OK with expected payloads.
+   - D3D11_QUERY_EVENT, D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT,
+     D3D11_QUERY_OCCLUSION, D3D11_QUERY_OCCLUSION_PREDICATE, and deferred
+     DoDeferredQuery all park, suppress redundant Flush() once submitted, and
+     return S_OK with expected payloads.
    - D3D11_ASYNC_GETDATA_DONOTFLUSH is preserved on early polls and spaced
      non-burst polls, and flushes once after a tight burst on an unsubmitted chunk.
    - No context mutex is held while WaitCPUFenceBounded executes.
@@ -111,9 +115,10 @@ touched = sorted(
 check(
     touched == [
         'src/d3d11/d3d11_context_imm.cpp',
+        'src/d3d11/d3d11_query.cpp',
         'src/d3d11/d3d11_query.hpp',
     ],
-    f'patch touches only d3d11_context_imm.cpp and d3d11_query.hpp (got {touched})',
+    f'patch touches only d3d11_context_imm.cpp, d3d11_query.cpp, and d3d11_query.hpp (got {touched})',
 )
 
 all_patches = sorted(patches_dir.glob('*.patch'))
@@ -163,6 +168,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-d3d11-park-') as tmp:
         sys.exit(1)
 
     query_hpp = (stage / 'src/d3d11/d3d11_query.hpp').read_text(encoding='utf-8')
+    query_cpp = (stage / 'src/d3d11/d3d11_query.cpp').read_text(encoding='utf-8')
     imm_cpp = (stage / 'src/d3d11/d3d11_context_imm.cpp').read_text(encoding='utf-8')
     queue_cpp = (stage / 'src/dxmt/dxmt_command_queue.cpp').read_text(encoding='utf-8')
 
@@ -203,14 +209,24 @@ with tempfile.TemporaryDirectory(prefix='madeira-d3d11-park-') as tmp:
     check(
         'D3D11_QUERY_EVENT' in fn_getdata
         and 'D3D11_QUERY_TIMESTAMP' in fn_getdata
-        and 'D3D11_QUERY_TIMESTAMP_DISJOINT' in fn_getdata,
-        'GetData routes EVENT, TIMESTAMP, and TIMESTAMP_DISJOINT through event_query park',
+        and 'D3D11_QUERY_TIMESTAMP_DISJOINT' in fn_getdata
+        and 'D3D11_QUERY_OCCLUSION' in fn_getdata
+        and 'D3D11_QUERY_OCCLUSION_PREDICATE' in fn_getdata,
+        'GetData routes EVENT, TIMESTAMP, TIMESTAMP_DISJOINT, OCCLUSION, and OCCLUSION_PREDICATE through bounded park',
+    )
+    check(
+        'DoDeferredQuery(query_list[index], seq_id)' in imm_cpp,
+        'ExecuteCommandList forwards seq_id into DoDeferredQuery for deferred occlusion queries',
     )
 
     # Extract event query types and constants from patched d3d11_query.hpp
     q_start = query_hpp.index('enum class QueryState {')
     q_end = query_hpp.index('HRESULT CreateOcculusionQuery(')
     query_block = query_hpp[q_start:q_end]
+    # Extract OcculusionQuery class from patched d3d11_query.cpp
+    occ_start = query_cpp.index('class OcculusionQuery :')
+    occ_end = query_cpp.index('HRESULT\nCreateOcculusionQuery(')
+    occ_block = query_cpp[occ_start:occ_end]
 
     harness = r'''
 #include <algorithm>
@@ -277,11 +293,43 @@ struct ID3D11Query : public ID3D11Asynchronous {
   virtual void STDMETHODCALLTYPE GetDesc(D3D11_QUERY_DESC *pDesc) = 0;
 };
 
+namespace dxmt {
+struct VisibilityResultQuery {
+  std::atomic<bool> ready{false};
+  std::atomic<uint64_t> value{0};
+  std::atomic<uint64_t> get_value_calls{0};
+  bool getValue(uint64_t *out) {
+    get_value_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ready.load(std::memory_order_acquire))
+      return false;
+    *out = value.load(std::memory_order_acquire);
+    return true;
+  }
+  void complete(uint64_t v) {
+    value.store(v, std::memory_order_release);
+    ready.store(true, std::memory_order_release);
+  }
+};
+
+template <typename T>
+struct Rc {
+  T *ptr = nullptr;
+  Rc() = default;
+  Rc(T *p) : ptr(p) {}
+  T *operator->() const { return ptr; }
+  T *get() const { return ptr; }
+};
+} // namespace dxmt
+
 struct IMTLD3DOcclusionQuery : public ID3D11Query {
   virtual HRESULT GetData(void *data) = 0;
   virtual bool Begin() = 0;
-  virtual bool End() = 0;
-  virtual int __query() = 0;
+  virtual bool End(uint64_t chunk_seq_id = 0) = 0;
+  virtual void DoDeferredQuery(dxmt::Rc<dxmt::VisibilityResultQuery> &deferred_query, uint64_t chunk_seq_id = 0) = 0;
+  virtual uint64_t TargetChunkSeqId() const = 0;
+  virtual uint32_t RecordPendingPoll(uint64_t now_ns) = 0;
+  virtual void NoteParkReturn(uint64_t now_ns) = 0;
+  virtual dxmt::Rc<dxmt::VisibilityResultQuery> __query() = 0;
 };
 
 namespace dxmt {
@@ -315,7 +363,7 @@ protected:
   D3D11_QUERY_DESC desc_;
 };
 
-''' + query_block + r'''
+''' + query_block + '\n' + occ_block + r'''
 
 struct PerfCounters {
   std::atomic<uint64_t> polls_event{0}, polls_other{0};
@@ -349,7 +397,7 @@ using d3d11_device_mutex = TrackedMutex;
 
 struct ArgumentEncodingContext {
   void signalEvent(uint64_t) {}
-  void endVisibilityResultQuery(int) {}
+  void endVisibilityResultQuery(Rc<VisibilityResultQuery>) {}
 };
 
 enum class CommandBufferState { Idle };
@@ -544,6 +592,82 @@ static void run_query_wait_case(
   out_wake_ms = wake_ns > done_ns ? double(wake_ns - done_ns) / 1e6 : 0.0;
 }
 
+static void run_occlusion_wait_case(
+    MTLD3D11ImmediateContext &ctx,
+    CommandQueue &q,
+    D3D11_QUERY qtype,
+    bool deferred,
+    uint64_t gpu_result,
+    uint64_t &out_polls,
+    uint64_t &out_parks,
+    uint64_t &out_extra_flushes,
+    double &out_wake_ms) {
+  MTLD3D11Device dev;
+  D3D11_QUERY_DESC desc{qtype, 0};
+  OcculusionQuery occ(&dev, &desc);
+  IMTLD3DOcclusionQuery *iface = &occ;
+
+  uint64_t target_chunk = 0;
+  Rc<VisibilityResultQuery> vis_q;
+  if (deferred) {
+    vis_q = new VisibilityResultQuery();
+    target_chunk = q.CurrentSeqId();
+    iface->DoDeferredQuery(vis_q, target_chunk);
+    ctx.RecordDraw();
+    ctx.Flush();
+  } else {
+    assert(iface->Begin());
+    ctx.RecordDraw();
+    target_chunk = q.CurrentSeqId();
+    ctx.End(iface);
+    vis_q = iface->__query();
+    ctx.Flush();
+  }
+
+  const uint64_t polls_before = g_perf.polls_other.load();
+  const uint64_t parks_before = q.park_calls.load();
+  const uint64_t flushes_before = ctx.flush_calls.load();
+
+  std::atomic<int64_t> gpu_done_ns{0};
+  std::thread gpu_thread([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    vis_q->complete(gpu_result);
+    gpu_done_ns.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            clock::now().time_since_epoch()).count(),
+        std::memory_order_release);
+    q.cpu_coherent.signal(target_chunk);
+  });
+
+  UINT64 occ_val = 0xdeadbeefULL;
+  BOOL pred_val = (gpu_result == 0) ? TRUE : FALSE;
+  void *data_ptr = (qtype == D3D11_QUERY_OCCLUSION_PREDICATE)
+                       ? static_cast<void *>(&pred_val)
+                       : static_cast<void *>(&occ_val);
+  UINT data_size = (qtype == D3D11_QUERY_OCCLUSION_PREDICATE) ? sizeof(BOOL) : sizeof(UINT64);
+
+  HRESULT hr = S_FALSE;
+  while ((hr = ctx.GetData(iface, data_ptr, data_size, 0)) == S_FALSE) {
+  }
+  const int64_t wake_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      clock::now().time_since_epoch()).count();
+  gpu_thread.join();
+
+  assert(hr == S_OK);
+  if (qtype == D3D11_QUERY_OCCLUSION_PREDICATE) {
+    assert(pred_val == (gpu_result != 0 ? TRUE : FALSE));
+  } else {
+    assert(occ_val == gpu_result);
+  }
+  assert(iface->TargetChunkSeqId() == 0);
+
+  out_polls = g_perf.polls_other.load() - polls_before;
+  out_parks = q.park_calls.load() - parks_before;
+  out_extra_flushes = ctx.flush_calls.load() - flushes_before;
+  const int64_t done_ns = gpu_done_ns.load(std::memory_order_acquire);
+  out_wake_ms = wake_ns > done_ns ? double(wake_ns - done_ns) / 1e6 : 0.0;
+}
+
 int main() {
   const bool park_expected = env::getEnvVar("MADEIRA_D3D11_GETDATA_PARK") != "0";
   CommandQueue q;
@@ -553,18 +677,41 @@ int main() {
   double ev_wake_ms = 0.0;
   run_query_wait_case(ctx, q, D3D11_QUERY_EVENT, ev_polls, ev_parks, ev_wake_ms);
 
-  std::printf("MODE=%s EVENT_POLLS=%llu PARKS=%llu WAKE_MS=%.3f MUTEX_HELD=%llu\n",
-              park_expected ? "PARK_ON" : "PARK_OFF",
-              (unsigned long long)ev_polls,
-              (unsigned long long)ev_parks,
-              ev_wake_ms,
-              (unsigned long long)q.park_with_mutex_held.load());
+  uint64_t occ_polls = 0, occ_parks = 0, occ_flushes = 0;
+  double occ_wake_ms = 0.0;
+  run_occlusion_wait_case(ctx, q, D3D11_QUERY_OCCLUSION, false, 4242ULL, occ_polls, occ_parks, occ_flushes, occ_wake_ms);
+
+  std::printf(
+      "MODE=%s EVENT_POLLS=%llu PARKS=%llu WAKE_MS=%.3f OCC_POLLS=%llu OCC_PARKS=%llu OCC_FLUSHES=%llu OCC_WAKE_MS=%.3f MUTEX_HELD=%llu\n",
+      park_expected ? "PARK_ON" : "PARK_OFF",
+      (unsigned long long)ev_polls,
+      (unsigned long long)ev_parks,
+      ev_wake_ms,
+      (unsigned long long)occ_polls,
+      (unsigned long long)occ_parks,
+      (unsigned long long)occ_flushes,
+      occ_wake_ms,
+      (unsigned long long)q.park_with_mutex_held.load());
 
   assert(q.park_with_mutex_held.load() == 0);
   if (park_expected) {
     assert(ev_parks > 0);
     assert(ev_polls < 500);
     assert(ev_wake_ms < 5.0);
+    assert(occ_parks > 0);
+    assert(occ_polls < 500);
+    assert(occ_flushes == 0);
+    assert(occ_wake_ms < 5.0);
+
+    // Also verify OCCLUSION_PREDICATE (TRUE & FALSE) and deferred DoDeferredQuery
+    uint64_t p_polls = 0, p_parks = 0, p_flushes = 0;
+    double p_wake_ms = 0.0;
+    run_occlusion_wait_case(ctx, q, D3D11_QUERY_OCCLUSION_PREDICATE, false, 7ULL, p_polls, p_parks, p_flushes, p_wake_ms);
+    assert(p_parks > 0 && p_polls < 500 && p_flushes == 0 && p_wake_ms < 5.0);
+    run_occlusion_wait_case(ctx, q, D3D11_QUERY_OCCLUSION_PREDICATE, true, 0ULL, p_polls, p_parks, p_flushes, p_wake_ms);
+    assert(p_parks > 0 && p_polls < 500 && p_flushes == 0 && p_wake_ms < 5.0);
+    run_occlusion_wait_case(ctx, q, D3D11_QUERY_OCCLUSION, true, 999ULL, p_polls, p_parks, p_flushes, p_wake_ms);
+    assert(p_parks > 0 && p_polls < 500 && p_flushes == 0 && p_wake_ms < 5.0);
 
     // Also verify TIMESTAMP and TIMESTAMP_DISJOINT
     uint64_t ts_polls = 0, ts_parks = 0;
@@ -659,16 +806,40 @@ int main() {
             failures += 1
 
         if run_on.returncode == 0 and run_off.returncode == 0:
-            m_on = re.search(r'EVENT_POLLS=(\d+)\s+PARKS=(\d+)\s+WAKE_MS=([0-9.]+)', run_on.stdout)
-            m_off = re.search(r'EVENT_POLLS=(\d+)\s+PARKS=(\d+)\s+WAKE_MS=([0-9.]+)', run_off.stdout)
+            m_on = re.search(
+                r'EVENT_POLLS=(\d+)\s+PARKS=(\d+)\s+WAKE_MS=([0-9.]+)\s+'
+                r'OCC_POLLS=(\d+)\s+OCC_PARKS=(\d+)\s+OCC_FLUSHES=(\d+)\s+OCC_WAKE_MS=([0-9.]+)',
+                run_on.stdout,
+            )
+            m_off = re.search(
+                r'EVENT_POLLS=(\d+)\s+PARKS=(\d+)\s+WAKE_MS=([0-9.]+)\s+'
+                r'OCC_POLLS=(\d+)\s+OCC_PARKS=(\d+)\s+OCC_FLUSHES=(\d+)\s+OCC_WAKE_MS=([0-9.]+)',
+                run_off.stdout,
+            )
             assert m_on and m_off
             polls_on, parks_on, wake_on = int(m_on.group(1)), int(m_on.group(2)), float(m_on.group(3))
+            occ_polls_on, occ_parks_on, occ_flushes_on, occ_wake_on = (
+                int(m_on.group(4)), int(m_on.group(5)), int(m_on.group(6)), float(m_on.group(7))
+            )
             polls_off, parks_off = int(m_off.group(1)), int(m_off.group(2))
-            check(parks_on > 0 and parks_off == 0, f'park enabled ({parks_on} parks) vs disabled via MADEIRA_D3D11_GETDATA_PARK=0 ({parks_off} parks)')
-            check(wake_on < 5.0, f'parked wake latency < 5 ms (got {wake_on:.3f} ms)')
+            occ_polls_off, occ_parks_off, occ_flushes_off = (
+                int(m_off.group(4)), int(m_off.group(5)), int(m_off.group(6))
+            )
+            check(parks_on > 0 and parks_off == 0, f'event park enabled ({parks_on} parks) vs disabled via MADEIRA_D3D11_GETDATA_PARK=0 ({parks_off} parks)')
+            check(wake_on < 5.0, f'event parked wake latency < 5 ms (got {wake_on:.3f} ms)')
             check(
                 polls_off > polls_on * 20,
-                f'poll count dropped dramatically ({polls_on} parked vs {polls_off} unparked, {polls_off / max(polls_on, 1):.1f}x reduction)',
+                f'event poll count dropped dramatically ({polls_on} parked vs {polls_off} unparked, {polls_off / max(polls_on, 1):.1f}x reduction)',
+            )
+            check(occ_parks_on > 0 and occ_parks_off == 0, f'occlusion park enabled ({occ_parks_on} parks) vs disabled ({occ_parks_off} parks)')
+            check(occ_wake_on < 5.0, f'occlusion parked wake latency < 5 ms (got {occ_wake_on:.3f} ms)')
+            check(
+                occ_flushes_on == 0 and occ_flushes_off > 100,
+                f'occlusion redundant Flush() eliminated ({occ_flushes_on} parked vs {occ_flushes_off} unparked)',
+            )
+            check(
+                occ_polls_off > occ_polls_on * 20,
+                f'occlusion poll count dropped dramatically ({occ_polls_on} parked vs {occ_polls_off} unparked, {occ_polls_off / max(occ_polls_on, 1):.1f}x reduction)',
             )
 
 print('PASS' if failures == 0 else f'FAIL ({failures})')
