@@ -8,7 +8,8 @@ IOS="$ROOT/toolchains/llvm-ios-build"
 TAG=llvmorg-15.0.7
 
 # CI restores archives and headers, not the LLVM Git checkout.
-if [[ "${GITHUB_ACTIONS:-}" == true && -s "$IOS/.madeira-cache.sha256" &&
+if [[ ( "${GITHUB_ACTIONS:-}" == true || "${MADEIRA_LLVM_CACHE_REUSE:-}" == 1 ) &&
+      -s "$IOS/.madeira-cache.sha256" &&
       -s "$IOS/lib/libLLVMCore.a" && -s "$IOS/lib/libLLVMSupport.a" &&
       -f "$IOS/include/llvm/Config/llvm-config.h" && -f "$SRC/llvm/include/llvm/IR/Module.h" ]] &&
    (cd "$IOS" && shasum -a 256 -c .madeira-cache.sha256 >/dev/null 2>&1); then

@@ -8,6 +8,7 @@ workflows:
       vars:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        MADEIRA_LLVM_CACHE_REUSE: "1"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/toolchains/llvm-ios-build/.madeira-cache.sha256
@@ -48,6 +49,15 @@ workflows:
           if [[ -f .gh-artifacts.env ]]; then
             # shellcheck disable=SC1091
             source .gh-artifacts.env
+          fi
+          # If a restored LLVM cache is incomplete/corrupt, remove the non-Git
+          # header directory so build-llvm-ios.sh can clone and rebuild cleanly.
+          if [[ -e toolchains/llvm-project && ! -e toolchains/llvm-project/.git ]]; then
+            if [[ ! -s toolchains/llvm-ios-build/.madeira-cache.sha256 ]] || \
+               ! (cd toolchains/llvm-ios-build && shasum -a 256 -c .madeira-cache.sha256 >/dev/null 2>&1); then
+              echo "Removing incomplete LLVM cache before rebuild"
+              rm -rf toolchains/llvm-project toolchains/llvm-ios-build
+            fi
           fi
           # Strip Codemagic's .pyenv/shims from PATH so Mesa/Meson doesn't hit
           # broken pyenv shims like python3.13 (exit 127) during kosmickrisp.
