@@ -81,20 +81,31 @@ if patch_0001.is_file():
 
 # Apply and revert against pinned wine HEAD in an isolated temporary directory
 # so this test is idempotent regardless of wine/ working tree state.
-orig_res = subprocess.run(
-    ["git", "-C", str(wine_dir), "show", "HEAD:dlls/winegstreamer/video_decoder.c"],
-    capture_output=True,
-)
-check(orig_res.returncode == 0 and len(orig_res.stdout) > 1000, "read HEAD:dlls/winegstreamer/video_decoder.c from wine")
+all_touched = sorted({
+    line.split(" b/")[-1]
+    for p in patches
+    for line in p.read_text(encoding="utf-8").splitlines()
+    if line.startswith("diff --git ")
+})
+orig_map = {}
+for rel in all_touched:
+    res = subprocess.run(
+        ["git", "-C", str(wine_dir), "show", f"HEAD:{rel}"],
+        capture_output=True,
+    )
+    check(res.returncode == 0 and len(res.stdout) > 1000, f"read HEAD:{rel} from wine")
+    if res.returncode == 0:
+        orig_map[rel] = res.stdout
 
-if orig_res.returncode == 0:
-    orig_bytes = orig_res.stdout
+if len(orig_map) == len(all_touched) and "dlls/winegstreamer/video_decoder.c" in orig_map:
     with tempfile.TemporaryDirectory(prefix="madeira-wine-patches-") as tmp:
         tmp_repo = Path(tmp)
         subprocess.run(["git", "init", "-q", str(tmp_repo)], check=True)
+        for rel, data in orig_map.items():
+            dst = tmp_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
         target = tmp_repo / "dlls/winegstreamer/video_decoder.c"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(orig_bytes)
 
         all_applied = True
         for p in patches:
@@ -147,7 +158,7 @@ if orig_res.returncode == 0:
                     if r.stderr:
                         print(r.stderr.strip())
             if all_reverted:
-                check(target.read_bytes() == orig_bytes, "reverted video_decoder.c matches wine HEAD byte-for-byte")
+                check(target.read_bytes() == orig_map["dlls/winegstreamer/video_decoder.c"], "reverted video_decoder.c matches wine HEAD byte-for-byte")
 
 print(f"{'FAIL' if failures else 'PASS'}: {failures} failure(s)")
 sys.exit(1 if failures else 0)
